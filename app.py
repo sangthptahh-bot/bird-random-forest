@@ -1,4 +1,4 @@
-"""Ứng dụng Streamlit: Hệ thống nhận diện giống loài chim (CUB-200-2011 + Random Forest)."""
+"""Ứng dụng Streamlit: Hệ thống nhận diện giống loài chim thuần Khai phá dữ liệu (CUB-200-2011 + Random Forest)."""
 
 from __future__ import annotations
 
@@ -16,17 +16,8 @@ import streamlit as st
 from PIL import Image
 from streamlit_cropper import st_cropper
 
-from config import (
-    CUB_DIR,
-    DEEP_METRICS_PATH,
-    DEEP_MODEL_PATH,
-    EDA_STATS_PATH,
-    IMAGES_DIR,
-    METRICS_PATH,
-    MODEL_PATH,
-)
+from config import CUB_DIR, EDA_STATS_PATH, IMAGES_DIR, METRICS_PATH, MODEL_PATH
 from src.dataset import crop_with_bbox, load_cub_metadata, load_image_rgb
-from src.deep_features import ConvNeXtFeatureExtractor, evaluate_ood_status
 from src.features import extract_features_from_rgb, visualize_image_features
 
 st.set_page_config(
@@ -91,7 +82,7 @@ st.markdown(
         color: #991b1b;
         padding: 0.95rem 1.1rem;
         border-radius: 10px;
-        font-size: 0.98rem;
+        font-size: 0.96rem;
         margin-bottom: 0.75rem;
     }
     .warn-badge {
@@ -109,23 +100,11 @@ st.markdown(
 )
 
 
-@st.cache_resource(show_spinner="Đang nạp mô hình Random Forest (Deep Features)...")
-def load_deep_bundle(path: Path = DEEP_MODEL_PATH) -> dict[str, Any] | None:
+@st.cache_resource(show_spinner="Đang nạp mô hình Random Forest & bộ phát hiện OOD cổ điển...")
+def load_model_bundle(path: Path = MODEL_PATH) -> dict[str, Any] | None:
     if not path.exists():
         return None
     return joblib.load(path)
-
-
-@st.cache_resource(show_spinner="Đang nạp mô hình Random Forest (Đặc trưng cổ điển)...")
-def load_classic_bundle(path: Path = MODEL_PATH) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    return joblib.load(path)
-
-
-@st.cache_resource(show_spinner="Đang nạp bộ trích xuất đặc trưng ConvNeXt-Tiny...")
-def load_deep_extractor() -> ConvNeXtFeatureExtractor:
-    return ConvNeXtFeatureExtractor()
 
 
 @st.cache_data(show_spinner=False)
@@ -162,40 +141,7 @@ def draw_bbox_on_image(img_rgb: np.ndarray, bbox: tuple[float, float, float, flo
     return out
 
 
-def predict_species_deep(
-    image_rgb: np.ndarray,
-    bundle: dict[str, Any],
-    extractor: ConvNeXtFeatureExtractor,
-    top_k: int = 5,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    sem = extractor.extract_single_with_semantic(image_rgb)
-    emb = sem["embedding"]
-    proba = bundle["pipeline"].predict_proba(emb.reshape(1, -1))[0]
-    class_names = bundle["class_names"]
-
-    top_indices = np.argsort(proba)[::-1][:top_k]
-    results = [
-        {
-            "rank": rank + 1,
-            "label": int(idx),
-            "species_name": class_names[int(idx)],
-            "probability": float(proba[int(idx)]),
-        }
-        for rank, idx in enumerate(top_indices)
-    ]
-
-    ood = evaluate_ood_status(
-        embedding=emb,
-        rf_proba=proba,
-        semantic_info=sem,
-        centroids=bundle["centroids"],
-        sim_threshold=bundle["sim_threshold"],
-        prob_threshold=bundle["prob_threshold"],
-    )
-    return results, ood
-
-
-def predict_species_classic(
+def predict_species(
     image_rgb: np.ndarray,
     bundle: dict[str, Any],
     top_k: int = 5,
@@ -205,6 +151,7 @@ def predict_species_classic(
     class_names = bundle["class_names"]
     proba = model.predict_proba(feats.reshape(1, -1))[0]
     top_indices = np.argsort(proba)[::-1][:top_k]
+
     results = [
         {
             "rank": rank + 1,
@@ -214,20 +161,21 @@ def predict_species_classic(
         }
         for rank, idx in enumerate(top_indices)
     ]
-    max_p = float(proba[int(top_indices[0])])
-    severity = "warning" if max_p < 0.08 else "ok"
-    reasons = (
-        [f"Xác suất cao nhất của mô hình cổ điển chỉ đạt **{max_p*100:.1f}%** (rất thấp, ảnh có thể nằm ngoài 200 loài CUB-200-2011)."]
-        if severity == "warning"
-        else []
-    )
-    return results, {
-        "severity": severity,
-        "is_ood": False,
-        "is_low_confidence": severity != "ok",
-        "rf_max_prob": max_p,
-        "reasons": reasons,
-    }
+
+    ood_detector = bundle.get("ood_detector")
+    if ood_detector is not None:
+        ood_info = ood_detector.evaluate_sample(feats, proba)
+    else:
+        max_p = float(proba[int(top_indices[0])])
+        ood_info = {
+            "severity": "warning" if max_p < 0.05 else "ok",
+            "is_ood": False,
+            "is_low_confidence": max_p < 0.05,
+            "rf_max_prob": max_p,
+            "reasons": [],
+        }
+
+    return results, ood_info
 
 
 def render_feature_visuals(image_rgb: np.ndarray) -> None:
@@ -257,8 +205,7 @@ def render_feature_visuals(image_rgb: np.ndarray) -> None:
 
 def render_overview_tab(
     eda_stats: dict[str, Any] | None,
-    deep_metrics: dict[str, Any] | None,
-    classic_metrics: dict[str, Any] | None,
+    metrics: dict[str, Any] | None,
     df_meta: pd.DataFrame | None,
 ) -> None:
     st.subheader("1. Giới thiệu bài toán & Quy trình Khai phá dữ liệu (KDD)")
@@ -268,12 +215,15 @@ def render_overview_tab(
             """
             **Đề tài:** *Xây dựng hệ thống nhận diện giống loài chim bằng kỹ thuật phân lớp dựa trên thuật toán Random Forest.*
 
-            - **Bộ dữ liệu:** **Caltech-UCSD Birds-200-2011 (CUB-200-2011)** — bộ dữ liệu chuẩn quốc tế cho bài toán phân lớp tinh (*Fine-Grained Image Classification*) gồm **200 loài chim hoang dã Bắc Mỹ** với **11.788 ảnh** kèm khung giới hạn (*Bounding Box*).
-            - **Tiền xử lý:** Cắt vùng chứa chim theo Bounding Box (thêm biên đệm 5%) để loại bỏ nhiễu nền.
-            - **So sánh 2 phương pháp trích xuất đặc trưng cho Random Forest:**
-              1. **Đặc trưng cổ điển (552 chiều):** Màu sắc không gian (`HSV` + `CIE-Lab`), Kết cấu (`LBP`) và Hình dạng (`HOG` + `Hu Moments`).
-              2. **Đặc trưng sâu (Deep Features — ConvNeXt-Tiny, 768 chiều + Shrinkage LDA):** Trích xuất vector biểu diễn ngữ nghĩa từ mạng CNN huấn luyện sẵn rồi phân lớp bằng **Random Forest (300 cây)** — nâng độ chính xác vượt trội trên cả 200 loài.
-            - **Cơ chế cảnh báo ngoài tập dữ liệu (Out-of-Distribution — OOD):** Kết hợp khoảng cách Cosine tới 200 tâm lớp CUB-200-2011, độ tự tin phiếu bầu Random Forest và kiểm tra ngữ nghĩa ImageNet-1K giúp phát hiện ngay ảnh không thuộc 200 loài CUB (như vẹt Macaw, gà, công, động vật khác...).
+            - **Bộ dữ liệu:** **Caltech-UCSD Birds-200-2011 (CUB-200-2011)** gồm **200 loài chim hoang dã Bắc Mỹ** với **11.788 ảnh** kèm khung giới hạn (*Bounding Box*).
+            - **Chiến lược chia dữ liệu:** **Stratified 80% Train / 20% Test** (`9.430` ảnh huấn luyện / `2.358` ảnh kiểm thử) giữ nguyên tỷ lệ cân bằng trên cả 200 loài.
+            - **Tiền xử lý & Trích xuất đặc trưng cổ điển (552 chiều — thuần Khai phá dữ liệu, không dùng Deep Learning):**
+              1. **Màu sắc không gian (HSV + CIE-Lab, 153 chiều):** Histogram HSV toàn ảnh, lưới 2×2 (đầu/lưng/cánh/bụng), vùng trung tâm 50% và các Color Moments (mean, std, skewness) trong không gian CIE-Lab.
+              2. **Kết cấu bề mặt (LBP, 68 chiều):** Local Binary Patterns đa tỷ lệ (`R=1`, `R=2`) và lưới 2×2 mô tả hoa văn lông chim.
+              3. **Hình dạng & biên cạnh (HOG + Hu Moments, 331 chiều):** Histogram of Oriented Gradients (`324`) và 7 bất biến hình dạng Hu (`7`).
+            - **Phân lớp & Cảnh báo ngoài 200 loài (OOD Guard cổ điển):**
+              - Thuật toán chính **Random Forest (300 cây)** so sánh với *Decision Tree*, *KNN* và *Extra Trees*.
+              - Bộ phát hiện ảnh ngoài 200 loài thuần `scikit-learn` kết hợp **5-NN Cosine Distance** (phát hiện ngoại lai theo khoảng cách), **Mahalanobis Distance (Ledoit-Wolf)** và **Random Forest Entropy** để cảnh báo ảnh không thuộc 200 loài chim CUB-200-2011 (như vẹt, gà, công, động vật khác...).
             """
         )
     with col_right:
@@ -286,21 +236,20 @@ def render_overview_tab(
             st.write("")
             r2c1, r2c2 = st.columns(2)
             with r2c1:
-                render_kpi("Tập huấn luyện", f"{eda_stats['train_count']:,}")
+                render_kpi("Tập Train (80%)", f"{eda_stats['train_count']:,}")
             with r2c2:
-                render_kpi("Tập kiểm thử", f"{eda_stats['test_count']:,}")
+                render_kpi("Tập Test (20%)", f"{eda_stats['test_count']:,}")
             st.write("")
-            active_m = deep_metrics if deep_metrics else classic_metrics
-            if active_m:
+            if metrics:
                 r3c1, r3c2 = st.columns(2)
                 with r3c1:
-                    render_kpi("Top-1 Accuracy (RF)", f"{active_m['rf_metrics']['top1_accuracy']*100:.2f}%")
+                    render_kpi("Top-1 Accuracy", f"{metrics['rf_metrics']['top1_accuracy']*100:.2f}%")
                 with r3c2:
-                    render_kpi("Top-5 Accuracy (RF)", f"{active_m['rf_metrics']['top5_accuracy']*100:.2f}%")
+                    render_kpi("Top-5 Accuracy", f"{metrics['rf_metrics']['top5_accuracy']*100:.2f}%")
 
     if eda_stats:
         st.divider()
-        st.subheader("2. Khám phá dữ liệu (EDA) — Phân bố ảnh theo 200 loài chim")
+        st.subheader("2. Khám phá dữ liệu (EDA) — Phân bố ảnh & tỷ lệ chia Train/Test 80/20")
         per_class_df = pd.DataFrame(eda_stats["per_class_counts"])
         c1, c2 = st.columns([1.6, 1])
         with c1:
@@ -317,7 +266,7 @@ def render_overview_tab(
         with c2:
             split_df = pd.DataFrame(
                 {
-                    "Tập dữ liệu": ["Train (Huấn luyện)", "Test (Kiểm thử)"],
+                    "Tập dữ liệu": ["Train (80%)", "Test (20%)"],
                     "Số ảnh": [eda_stats["train_count"], eda_stats["test_count"]],
                 }
             )
@@ -325,7 +274,7 @@ def render_overview_tab(
                 split_df,
                 values="Số ảnh",
                 names="Tập dữ liệu",
-                title="Tỷ lệ phân chia Train / Test chuẩn CUB-200-2011",
+                title="Tỷ lệ phân chia Stratified Train / Test (80 / 20)",
                 color_discrete_sequence=["#2a9d8f", "#e76f51"],
                 hole=0.42,
             )
@@ -352,38 +301,36 @@ def render_overview_tab(
                         img,
                         (row["bbox_x"], row["bbox_y"], row["bbox_w"], row["bbox_h"]),
                     )
-                split_label = "Train" if row["is_train"] == 1 else "Test"
+                split_label = "Train 80%" if row["is_train"] == 1 else "Test 20%"
                 col.image(img, caption=f"ID #{row['image_id']} ({split_label})", width="stretch")
             except Exception:
                 col.warning("Không đọc được ảnh mẫu.")
 
 
 def render_predict_tab(
-    deep_bundle: dict[str, Any] | None,
-    classic_bundle: dict[str, Any] | None,
+    bundle: dict[str, Any] | None,
     eda_stats: dict[str, Any] | None,
     df_meta: pd.DataFrame | None,
-    use_deep_mode: bool,
 ) -> None:
-    st.subheader("🔍 Nhận diện giống loài chim bằng Random Forest")
+    st.subheader("🔍 Nhận diện giống loài chim bằng Random Forest (Đặc trưng cổ điển 552 chiều)")
 
-    active_bundle = deep_bundle if use_deep_mode else classic_bundle
-    if active_bundle is None:
-        cmd = "python -m src.train_deep" if use_deep_mode else "python -m src.train"
-        st.error(f"Chưa tìm thấy file mô hình tương ứng. Vui lòng chạy `{cmd}` trước.")
+    if bundle is None:
+        st.error("Chưa tìm thấy file mô hình đã huấn luyện. Vui lòng chạy `python -m src.train` trước.")
         return
 
-    # Danh sách tra cứu 200 loài hỗ trợ
     with st.expander("📋 Tra cứu nhanh danh sách 200 loài chim có trong CUB-200-2011 (lưu ý: không có vẹt, gà, công...)"):
-        query = st.text_input("Tìm tên loài chim (tiếng Anh, ví dụ: Cardinal, Blue Jay, Hummingbird, Kingfisher...):", "")
-        all_species = active_bundle["class_names"]
+        query = st.text_input(
+            "Tìm tên loài chim (tiếng Anh, ví dụ: Cardinal, Blue Jay, Hummingbird, Kingfisher, Indigo Bunting...):",
+            "",
+        )
+        all_species = bundle["class_names"]
         filtered = [s for s in all_species if query.lower() in s.lower()] if query.strip() else all_species
-        st.caption(f"Tìm thấy **{len(filtered)} / {len(all_species)}** loài trong tập dữ liệu CUB-200-2011:")
+        st.caption(f"Tìm thấy **{len(filtered)} / {len(all_species)}** loài trong bộ dữ liệu CUB-200-2011:")
         st.write(", ".join(filtered))
 
     mode = st.radio(
         "Chọn nguồn ảnh đầu vào:",
-        ["Tải ảnh chim từ máy tính", "Chọn nhanh ảnh từ tập kiểm thử (Test CUB-200-2011)"],
+        ["Tải ảnh chim từ máy tính", "Chọn nhanh ảnh từ tập kiểm thử (Test 20% CUB-200-2011)"],
         horizontal=True,
     )
 
@@ -413,7 +360,7 @@ def render_predict_tab(
         c_sel1, c_sel2 = st.columns([2, 1])
         with c_sel1:
             species_opts = sorted(test_df["species_name"].unique().tolist())
-            selected_sp = st.selectbox("Lọc theo loài trong tập Test:", species_opts, index=10)
+            selected_sp = st.selectbox("Lọc theo loài trong tập Test (20%):", species_opts, index=10)
         sp_rows = test_df[test_df["species_name"] == selected_sp].reset_index(drop=True)
         with c_sel2:
             img_idx = st.number_input(
@@ -432,16 +379,11 @@ def render_predict_tab(
         input_rgb = crop_with_bbox(raw_rgb, auto_bbox) if use_bbox_crop else raw_rgb
 
     if input_rgb is None:
-        st.info("Hãy tải một bức ảnh chim hoặc chọn ảnh từ tập Test để bắt đầu nhận diện.")
+        st.info("Hãy tải một bức ảnh chim hoặc chọn ảnh từ tập Test 20% để bắt đầu nhận diện.")
         return
 
-    if use_deep_mode:
-        extractor = load_deep_extractor()
-        with st.spinner("Đang trích xuất Deep Features (ConvNeXt-Tiny), kiểm tra OOD và phân lớp Random Forest..."):
-            top_preds, ood_info = predict_species_deep(input_rgb, active_bundle, extractor, top_k=5)
-    else:
-        with st.spinner("Đang trích xuất 552 đặc trưng cổ điển và phân lớp bằng Random Forest..."):
-            top_preds, ood_info = predict_species_classic(input_rgb, active_bundle, top_k=5)
+    with st.spinner("Đang trích xuất 552 đặc trưng (HSV/Lab + HOG + LBP + Hu), kiểm tra OOD và phân lớp Random Forest..."):
+        top_preds, ood_info = predict_species(input_rgb, bundle, top_k=5)
 
     best = top_preds[0]
     col_img, col_res = st.columns([1, 1.4])
@@ -458,24 +400,23 @@ def render_predict_tab(
             else:
                 st.warning(f"Nhãn thực tế: **{ground_truth}**")
 
-        if use_deep_mode and "max_centroid_similarity" in ood_info:
+        if "knn_cosine_distance" in ood_info:
             st.caption(
-                f"Chỉ số OOD — Cosine Similarity với tâm lớp CUB gần nhất: "
-                f"**{ood_info['max_centroid_similarity']:.3f}** (ngưỡng an toàn `{ood_info['sim_threshold']:.3f}`) | "
-                f"Entropy: `{ood_info['rf_entropy_norm']:.3f}`"
+                f"Chỉ số OOD cổ điển — 5-NN Cosine Distance: **{ood_info['knn_cosine_distance']:.3f}** "
+                f"(ngưỡng cảnh báo `{ood_info['cos_dist_warn']:.3f}`, ngưỡng OOD `{ood_info['cos_dist_ood']:.3f}`) | "
+                f"Mahalanobis: `{ood_info['mahalanobis_distance']:.1f}` | Entropy: `{ood_info['rf_entropy_norm']:.3f}`"
             )
 
     with col_res:
-        # Hiển thị cảnh báo OOD nếu ảnh không thuộc 200 loài CUB-200-2011
         if ood_info["severity"] == "ood":
             reasons_html = "<br/>".join(f"• {r}" for r in ood_info["reasons"])
             st.markdown(
                 f"""
                 <div class="ood-badge">
-                    <strong>⚠️ CẢNH BÁO NGOÀI TẬP DỮ LIỆU (Out-of-Distribution)</strong><br/>
-                    Ảnh này nhiều khả năng <strong>KHÔNG thuộc 200 loài chim trong tập CUB-200-2011</strong>.<br/>
+                    <strong>⚠️ CẢNH BÁO: ẢNH CÓ THỂ KHÔNG THUỘC 200 LOÀI CHIM CUB-200-2011 (OOD)</strong><br/>
+                    Bộ phát hiện ngoại lai cổ điển (5-NN Cosine / Mahalanobis / Entropy) phát hiện mẫu nằm ngoài phân bố 200 loài chim đã học:<br/>
                     {reasons_html}<br/>
-                    <em>Gợi ý: Biểu đồ bên dưới chỉ là 5 loài gần nhất trong 200 loài CUB-200-2011 mang tính tham khảo.</em>
+                    <em>Lưu ý: Bộ dữ liệu CUB-200-2011 chỉ gồm 200 loài chim Bắc Mỹ (không có vẹt, gà, công, cú, đại bàng hay vật thể khác). Top-5 bên dưới chỉ là các loài gần nhất mang tính tham khảo.</em>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -485,9 +426,9 @@ def render_predict_tab(
             st.markdown(
                 f"""
                 <div class="warn-badge">
-                    <strong>⚠️ ĐỘ TIN CẬY THẤP</strong><br/>
+                    <strong>⚠️ CẢNH BÁO ĐỘ TIN CẬY THẤP (NGHI NGỜ NGOÀI 200 LOÀI)</strong><br/>
                     {reasons_html}<br/>
-                    <em>Hãy thử cắt khung (Crop) sát chú chim hơn, hoặc kiểm tra xem loài này có thuộc 200 loài CUB-200-2011 không.</em>
+                    <em>Hãy thử cắt khung (Crop) sát chú chim hơn, hoặc kiểm tra danh sách 200 loài ở mục tra cứu phía trên.</em>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -497,7 +438,7 @@ def render_predict_tab(
                 f"""
                 <div class="pred-badge">
                     🏆 Loài chim dự đoán (Top-1): {best['species_name']}
-                    <br/>Độ tin cậy (Random Forest): {best['probability']*100:.2f}%
+                    <br/>Độ tin cậy (Tỷ lệ phiếu bầu Random Forest): {best['probability']*100:.2f}%
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -531,29 +472,15 @@ def render_predict_tab(
                     ):
                         st.image(load_image_rgb(rep_path), caption=f"Ảnh mẫu CUB-200-2011: {best['species_name']}", width=280)
 
-    with st.expander("🔬 Xem trực quan đặc trưng cổ điển (HSV, HOG, LBP) của ảnh này"):
+    with st.expander("🔬 Xem trực quan đặc trưng trích xuất (HSV, HOG, LBP) của ảnh này"):
         render_feature_visuals(input_rgb)
 
 
-def render_evaluation_tab(
-    deep_metrics: dict[str, Any] | None,
-    classic_metrics: dict[str, Any] | None,
-) -> None:
-    st.subheader("📊 Đánh giá & So sánh hiệu năng mô hình trên toàn bộ 200 loài chim")
-
-    available_views = []
-    if deep_metrics is not None:
-        available_views.append("Deep Features (ConvNeXt-Tiny) + Random Forest [Nâng cấp]")
-    if classic_metrics is not None:
-        available_views.append("Đặc trưng cổ điển (HSV+Lab+HOG+LBP, 552d) + Random Forest")
-
-    if not available_views:
-        st.error("Chưa có dữ liệu đánh giá.")
+def render_evaluation_tab(metrics: dict[str, Any] | None) -> None:
+    st.subheader("📊 Đánh giá & So sánh hiệu năng mô hình (Tập Test 20% — 200 loài chim)")
+    if metrics is None:
+        st.error("Chưa có dữ liệu đánh giá (`artifacts/evaluation_metrics.json`).")
         return
-
-    chosen_view = st.radio("Chọn bộ kết quả đánh giá chi tiết:", available_views, horizontal=True)
-    metrics = deep_metrics if "Deep Features" in chosen_view else classic_metrics
-    assert metrics is not None
 
     rf_m = metrics["rf_metrics"]
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -564,34 +491,35 @@ def render_evaluation_tab(
     with k3:
         render_kpi("Top-10 Accuracy", f"{rf_m['top10_accuracy']*100:.2f}%")
     with k4:
-        render_kpi("OOB Score", f"{rf_m.get('oob_score', 0.0)*100:.2f}%")
+        render_kpi("OOB Score", f"{rf_m['oob_score']*100:.2f}%")
     with k5:
         render_kpi("Macro F1-Score", f"{rf_m['macro_f1']*100:.2f}%")
 
     st.caption(
-        f"Xác suất đoán ngẫu nhiên trên **200 loài chim** chỉ là `0.50%`. "
-        f"Mô hình đang xem đạt **{rf_m['top1_accuracy']*100:.2f}% Top-1** (gấp **{rf_m['top1_accuracy']/0.005:.1f} lần** đoán ngẫu nhiên) "
-        f"và **{rf_m['top5_accuracy']*100:.2f}% Top-5** trên tập kiểm thử chuẩn 5.794 ảnh."
+        f"Phân chia **{metrics.get('split_strategy', 'Stratified 80/20')}** "
+        f"(`{metrics['train_samples']:,}` ảnh Train / `{metrics['test_samples']:,}` ảnh Test). "
+        f"Với 200 loài chim (xác suất đoán ngẫu nhiên chỉ `0.50%`), Random Forest trên 552 đặc trưng cổ điển vượt gấp "
+        f"**{rf_m['top1_accuracy'] / 0.005:.1f} lần** so với ngẫu nhiên ở Top-1 và đạt **{rf_m['top5_accuracy']*100:.2f}%** ở Top-5."
     )
 
     st.divider()
-    st.subheader("1. So sánh hiệu năng giữa các thuật toán & phương pháp đặc trưng")
+    st.subheader("1. So sánh Random Forest với các thuật toán Khai phá dữ liệu khác")
     comp_df = pd.DataFrame(metrics["model_comparison"])
     display_comp = comp_df.copy()
     for col in ("top1_accuracy", "top5_accuracy", "top10_accuracy", "macro_precision", "macro_recall", "macro_f1"):
         display_comp[col] = (display_comp[col] * 100).round(2)
 
-    cols_to_show = ["model_name", "top1_accuracy", "top5_accuracy", "top10_accuracy", "macro_f1", "train_seconds"]
-    rename_map = {
-        "model_name": "Mô hình",
-        "top1_accuracy": "Top-1 (%)",
-        "top5_accuracy": "Top-5 (%)",
-        "top10_accuracy": "Top-10 (%)",
-        "macro_f1": "Macro F1 (%)",
-        "train_seconds": "Thời gian train (s)",
-    }
     st.dataframe(
-        display_comp[cols_to_show].rename(columns=rename_map),
+        display_comp.rename(
+            columns={
+                "model_name": "Mô hình",
+                "top1_accuracy": "Top-1 (%)",
+                "top5_accuracy": "Top-5 (%)",
+                "top10_accuracy": "Top-10 (%)",
+                "macro_f1": "Macro F1 (%)",
+                "train_seconds": "Thời gian train (s)",
+            }
+        )[["Mô hình", "Top-1 (%)", "Top-5 (%)", "Top-10 (%)", "Macro F1 (%)", "Thời gian train (s)"]],
         width="stretch",
         hide_index=True,
     )
@@ -611,10 +539,10 @@ def render_evaluation_tab(
         y="Giá trị (%)",
         color="Chỉ số",
         barmode="group",
-        title="Biểu đồ so sánh hiệu năng giữa các mô hình",
+        title="Biểu đồ so sánh hiệu năng giữa các thuật toán phân lớp (Train/Test 80/20)",
         color_discrete_sequence=["#1b6ca8", "#2a9d8f", "#f4a261"],
     )
-    fig_comp.update_layout(xaxis_title="", height=410, margin=dict(l=20, r=20, t=45, b=30))
+    fig_comp.update_layout(xaxis_title="", height=370, margin=dict(l=20, r=20, t=45, b=30))
     st.plotly_chart(fig_comp, width="stretch")
 
     st.divider()
@@ -714,7 +642,6 @@ def render_evaluation_tab(
         "Chọn từ 2 đến 20 loài để hiển thị Ma trận nhầm lẫn:",
         options=class_names,
         default=top10_default,
-        key=f"cm_select_{chosen_view[:8]}",
     )
     if len(selected_species) >= 2:
         sel_idx = [class_names.index(s) for s in selected_species]
@@ -732,13 +659,13 @@ def render_evaluation_tab(
         st.plotly_chart(fig_cm, width="stretch")
 
 
-def render_feature_tab(classic_metrics: dict[str, Any] | None, df_meta: pd.DataFrame | None) -> None:
+def render_feature_tab(metrics: dict[str, Any] | None, df_meta: pd.DataFrame | None) -> None:
     st.subheader("🧬 Phân tích tầm quan trọng đặc trưng (Random Forest Feature Importance)")
-    if classic_metrics is None:
-        st.error("Chưa có dữ liệu phân tích đặc trưng (`artifacts/evaluation_metrics.json`).")
+    if metrics is None:
+        st.error("Chưa có dữ liệu đánh giá (`artifacts/evaluation_metrics.json`).")
         return
 
-    group_df = pd.DataFrame(classic_metrics["feature_group_importance"])
+    group_df = pd.DataFrame(metrics["feature_group_importance"])
     group_df["importance_pct"] = (group_df["total_importance"] * 100).round(2)
 
     c1, c2 = st.columns([1.2, 1])
@@ -749,7 +676,7 @@ def render_feature_tab(classic_metrics: dict[str, Any] | None, df_meta: pd.DataF
             y="group",
             orientation="h",
             text=group_df.sort_values("importance_pct", ascending=True)["importance_pct"].map(lambda v: f"{v:.2f}%"),
-            title="Tổng mức độ đóng góp theo từng nhóm đặc trưng cổ điển (%)",
+            title="Tổng mức độ đóng góp theo từng nhóm đặc trưng (%)",
             labels={"importance_pct": "Tỷ trọng đóng góp (%)", "group": "Nhóm đặc trưng"},
             color="importance_pct",
             color_continuous_scale="Viridis",
@@ -772,14 +699,14 @@ def render_feature_tab(classic_metrics: dict[str, Any] | None, df_meta: pd.DataF
         )
 
     st.divider()
-    top_f_df = pd.DataFrame(classic_metrics["top_features"][:20])
+    top_f_df = pd.DataFrame(metrics["top_features"][:20])
     fig_top = px.bar(
         top_f_df.sort_values("importance", ascending=True),
         x="importance",
         y="feature_name",
         color="group",
         orientation="h",
-        title="Top 20 đặc trưng cổ điển quan trọng nhất theo chỉ số Gini Importance",
+        title="Top 20 đặc trưng đơn lẻ quan trọng nhất theo chỉ số Gini Importance",
         labels={"importance": "Gini Importance", "feature_name": "Tên đặc trưng", "group": "Nhóm"},
     )
     fig_top.update_layout(height=520, margin=dict(l=10, r=20, t=45, b=20))
@@ -806,44 +733,37 @@ def main() -> None:
         """
         <div class="hero-card">
             <h1>🐦 Hệ Thống Nhận Diện Giống Loài Chim — Random Forest</h1>
-            <p>Đề tài Khai phá dữ liệu | Bộ dữ liệu CUB-200-2011 (200 loài chim) | Deep Features (ConvNeXt-Tiny) + Đặc trưng cổ điển + Cảnh báo OOD</p>
+            <p>Đề tài Khai phá dữ liệu (Thuần cổ điển) | CUB-200-2011 (200 loài, chia Train/Test 80/20) | HSV/Lab + HOG + LBP + Hu + Cảnh báo OOD</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    deep_bundle = load_deep_bundle()
-    classic_bundle = load_classic_bundle()
-    deep_metrics = load_json_file(DEEP_METRICS_PATH)
-    classic_metrics = load_json_file(METRICS_PATH)
+    bundle = load_model_bundle()
+    metrics = load_json_file(METRICS_PATH)
     eda_stats = load_json_file(EDA_STATS_PATH)
     df_meta = load_metadata_cached()
 
     with st.sidebar:
-        st.header("⚙️ Cấu hình mô hình")
-        mode_options = []
-        if deep_bundle is not None:
-            mode_options.append("🚀 Deep Features (ConvNeXt-Tiny) + RF [Khuyên dùng]")
-        if classic_bundle is not None:
-            mode_options.append("🎨 Đặc trưng cổ điển (HSV+HOG+LBP) + RF")
-
-        if mode_options:
-            selected_mode = st.radio("Chọn bộ trích xuất đặc trưng:", mode_options, index=0)
-            use_deep_mode = selected_mode.startswith("🚀")
-        else:
-            use_deep_mode = True
-            st.warning("Chưa có mô hình nào được huấn luyện.")
-
+        st.header("📌 Thông tin hệ thống")
+        st.markdown(
+            """
+            - **Thuật toán chính:** Random Forest (`300` cây)
+            - **Bộ dữ liệu:** CUB-200-2011 (`200` loài)
+            - **Tỷ lệ chia:** Stratified **80% Train / 20% Test**
+            - **Đặc trưng:** `552` chiều cổ điển (HSV/Lab + HOG + LBP + Hu)
+            - **Cảnh báo OOD:** `5-NN Cosine` + `Mahalanobis` + `Entropy` (không dùng Deep Learning)
+            """
+        )
         st.divider()
-        st.header("📌 Chỉ số mô hình đang dùng")
-        shown_m = deep_metrics if (use_deep_mode and deep_metrics) else classic_metrics
-        if shown_m is not None:
-            st.success("Trạng thái: **Sẵn sàng**")
-            st.metric("Top-1 Accuracy", f"{shown_m['rf_metrics']['top1_accuracy']*100:.2f}%")
-            st.metric("Top-5 Accuracy", f"{shown_m['rf_metrics']['top5_accuracy']*100:.2f}%")
-            st.metric("Top-10 Accuracy", f"{shown_m['rf_metrics']['top10_accuracy']*100:.2f}%")
-            if use_deep_mode:
-                st.caption("Đã bật bộ bảo vệ phát hiện ảnh ngoài 200 loài (OOD Guard).")
+        if bundle is not None and metrics is not None:
+            st.success("Trạng thái mô hình: **Sẵn sàng**")
+            st.metric("Top-1 Accuracy (Test 20%)", f"{metrics['rf_metrics']['top1_accuracy']*100:.2f}%")
+            st.metric("Top-5 Accuracy (Test 20%)", f"{metrics['rf_metrics']['top5_accuracy']*100:.2f}%")
+            st.metric("Top-10 Accuracy (Test 20%)", f"{metrics['rf_metrics']['top10_accuracy']*100:.2f}%")
+            st.metric("OOB Score", f"{metrics['rf_metrics']['oob_score']*100:.2f}%")
+        else:
+            st.warning("Mô hình chưa được huấn luyện. Chạy `python -m src.train`.")
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
@@ -855,13 +775,13 @@ def main() -> None:
     )
 
     with tab1:
-        render_predict_tab(deep_bundle, classic_bundle, eda_stats, df_meta, use_deep_mode)
+        render_predict_tab(bundle, eda_stats, df_meta)
     with tab2:
-        render_overview_tab(eda_stats, deep_metrics, classic_metrics, df_meta)
+        render_overview_tab(eda_stats, metrics, df_meta)
     with tab3:
-        render_evaluation_tab(deep_metrics, classic_metrics)
+        render_evaluation_tab(metrics)
     with tab4:
-        render_feature_tab(classic_metrics, df_meta)
+        render_feature_tab(metrics, df_meta)
 
 
 if __name__ == "__main__":

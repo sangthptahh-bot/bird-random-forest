@@ -1,4 +1,4 @@
-"""Đọc metadata, thống kê EDA và tiền xử lý ảnh cho bộ dữ liệu CUB-200-2011."""
+"""Đọc metadata, chia Train/Test 80/20 phân tầng, thống kê EDA và tiền xử lý ảnh CUB-200-2011."""
 
 from __future__ import annotations
 
@@ -8,18 +8,23 @@ from typing import Any
 import cv2
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import train_test_split
 
-from config import BBOX_PADDING_RATIO, CUB_DIR, IMAGES_DIR
+from config import BBOX_PADDING_RATIO, CUB_DIR, IMAGES_DIR, RANDOM_STATE, TEST_SIZE
 
 
 def format_species_name(raw_name: str) -> str:
-    """Chuyển '001.Black_footed_Albatross' thành 'Black Footed Albatross'."""
+    """Chuyển '001.Black_footed_Albatross' thành 'Black footed Albatross'."""
     name = raw_name.split(".", 1)[-1] if "." in raw_name else raw_name
     return name.replace("_", " ").strip()
 
 
-def load_cub_metadata(cub_dir: Path = CUB_DIR) -> pd.DataFrame:
-    """Gộp toàn bộ bảng metadata chuẩn của CUB-200-2011 thành một DataFrame."""
+def load_cub_metadata(
+    cub_dir: Path = CUB_DIR,
+    test_size: float = TEST_SIZE,
+    random_state: int = RANDOM_STATE,
+) -> pd.DataFrame:
+    """Gộp metadata CUB-200-2011 và chia Train/Test theo tỷ lệ 80/20 phân tầng (Stratified)."""
     images_df = pd.read_csv(
         cub_dir / "images.txt",
         sep=" ",
@@ -35,11 +40,6 @@ def load_cub_metadata(cub_dir: Path = CUB_DIR) -> pd.DataFrame:
         sep=" ",
         names=["class_id", "raw_class_name"],
     )
-    split_df = pd.read_csv(
-        cub_dir / "train_test_split.txt",
-        sep=" ",
-        names=["image_id", "is_train"],
-    )
     bboxes_df = pd.read_csv(
         cub_dir / "bounding_boxes.txt",
         sep=" ",
@@ -49,13 +49,25 @@ def load_cub_metadata(cub_dir: Path = CUB_DIR) -> pd.DataFrame:
     df = (
         images_df.merge(labels_df, on="image_id")
         .merge(classes_df, on="class_id")
-        .merge(split_df, on="image_id")
         .merge(bboxes_df, on="image_id")
     )
     df["species_name"] = df["raw_class_name"].apply(format_species_name)
     df["label"] = df["class_id"] - 1  # 0-indexed (0..199)
     df["full_path"] = df["rel_path"].apply(lambda p: str(cub_dir / "images" / p))
-    return df.sort_values("image_id").reset_index(drop=True)
+    df = df.sort_values("image_id").reset_index(drop=True)
+
+    # Chia tập Train/Test theo tỷ lệ 80/20 phân tầng trên cả 200 loài
+    indices = np.arange(len(df))
+    train_idx, _ = train_test_split(
+        indices,
+        test_size=test_size,
+        random_state=random_state,
+        stratify=df["label"].to_numpy(),
+    )
+    is_train = np.zeros(len(df), dtype=np.int8)
+    is_train[train_idx] = 1
+    df["is_train"] = is_train
+    return df
 
 
 def load_image_rgb(image_path: str | Path) -> np.ndarray:
@@ -111,22 +123,22 @@ def compute_eda_stats(df: pd.DataFrame) -> dict[str, Any]:
     )
     per_class["test"] = per_class["total"] - per_class["train"]
 
-    # Thống kê phân bố kích thước bbox
     bbox_areas = df["bbox_w"] * df["bbox_h"]
     bbox_ratios = (df["bbox_w"] / df["bbox_h"].clip(lower=1.0)).clip(upper=5.0)
 
-    # Ảnh đại diện cho từng loài (lấy ảnh đầu tiên của tập train để minh họa)
     rep_rows = df[df["is_train"] == 1].groupby("label").first().reset_index()
     representative_images = {
         int(row["label"]): str(row["rel_path"]) for _, row in rep_rows.iterrows()
     }
 
     return {
+        "split_strategy": "Stratified 80/20",
         "total_images": total_images,
         "num_classes": num_classes,
         "train_count": train_count,
         "test_count": test_count,
         "train_ratio": round(train_count / total_images, 4),
+        "test_ratio": round(test_count / total_images, 4),
         "min_images_per_class": int(per_class["total"].min()),
         "max_images_per_class": int(per_class["total"].max()),
         "mean_images_per_class": round(float(per_class["total"].mean()), 2),

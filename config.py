@@ -11,24 +11,24 @@ ARCHIVE_PATH = DATA_DIR / "CUB_200_2011.tgz"
 CUB_DIR = DATA_DIR / "CUB_200_2011"
 IMAGES_DIR = CUB_DIR / "images"
 FEATURES_CACHE_PATH = DATA_DIR / "cub200_features.npz"
-DEEP_FEATURES_CACHE_PATH = DATA_DIR / "cub200_convnext_features.npz"
 
 # Đường dẫn lưu mô hình và kết quả đánh giá
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
 MODEL_PATH = ARTIFACTS_DIR / "rf_cub200_model.joblib"
-DEEP_MODEL_PATH = ARTIFACTS_DIR / "rf_cub200_deep_model.joblib"
 METRICS_PATH = ARTIFACTS_DIR / "evaluation_metrics.json"
-DEEP_METRICS_PATH = ARTIFACTS_DIR / "deep_evaluation_metrics.json"
 EDA_STATS_PATH = ARTIFACTS_DIR / "eda_stats.json"
 
-# URL tải bộ dữ liệu CUB-200-2011 (ưu tiên mirror tốc độ cao CDN, dự phòng CaltechDATA)
+# URL tải bộ dữ liệu CUB-200-2011 (ưu tiên mirror CDN tốc độ cao, dự phòng CaltechDATA)
 CUB_DOWNLOAD_URLS = [
     "https://huggingface.co/heatingma/pygmtools/resolve/main/CUB_200_2011.tgz",
     "https://data.caltech.edu/records/65de6-vp158/files/CUB_200_2011.tgz?download=1",
     "http://www.vision.caltech.edu/visipedia-data/CUB-200-2011/CUB_200_2011.tgz",
 ]
 
-# Tham số tiền xử lý ảnh & trích xuất đặc trưng
+# Tham số chia dữ liệu Train / Test (Stratified 80% / 20% trên toàn bộ 200 loài)
+TEST_SIZE = 0.20
+
+# Tham số tiền xử lý ảnh & trích xuất đặc trưng cổ điển (552 chiều)
 IMAGE_SIZE = (128, 128)
 HOG_IMAGE_SIZE = (64, 64)
 BBOX_PADDING_RATIO = 0.05  # Mở rộng thêm 5% quanh bounding box để giữ biên cánh/mỏ

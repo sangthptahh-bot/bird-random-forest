@@ -1,12 +1,12 @@
-"""Unit tests cho pipeline trích xuất đặc trưng và tiền xử lý ảnh CUB-200-2011."""
+"""Unit tests cho pipeline trích xuất đặc trưng cổ điển, tiền xử lý ảnh và bộ phát hiện OOD."""
 
 from __future__ import annotations
 
 import numpy as np
 
 from src.dataset import crop_with_bbox, format_species_name
-from src.deep_features import compute_class_centroids, evaluate_ood_status, l2_normalize
 from src.features import extract_features_from_rgb, get_feature_metadata, visualize_image_features
+from src.ood_detector import ClassicalOODDetector
 
 
 def test_format_species_name() -> None:
@@ -46,37 +46,27 @@ def test_visualize_image_features() -> None:
     assert len(vis["h_hist"]) == 16
 
 
-def test_ood_detector_flags_macaw_and_accepts_in_distribution() -> None:
-    rng = np.random.default_rng(123)
-    X_train = rng.normal(size=(20, 16)).astype(np.float32)
-    y_train = np.array([i % 4 for i in range(20)], dtype=np.int32)
-    centroids = compute_class_centroids(X_train, y_train, num_classes=4)
-    assert centroids.shape == (4, 16)
+def test_classical_ood_detector_flags_outlier_and_accepts_inlier() -> None:
+    rng = np.random.default_rng(42)
+    X_train = rng.normal(loc=0.0, scale=1.0, size=(200, 16)).astype(np.float32)
+    X_val = rng.normal(loc=0.0, scale=1.0, size=(100, 16)).astype(np.float32)
 
-    # Ảnh con vẹt (Macaw - ImageNet ID 88) phải bị gắn cờ OOD
-    emb = l2_normalize(centroids[0:1])[0]
-    proba = np.array([0.08, 0.05, 0.02, 0.85], dtype=np.float32)
-    macaw_sem = {
-        "imagenet_id": 88,
-        "imagenet_label": "macaw",
-        "imagenet_prob": 0.92,
-        "imagenet_is_bird": True,
-        "imagenet_bird_prob_sum": 0.96,
-        "non_cub_bird_vn": "Vẹt đuôi dài Nam Mỹ (Macaw)",
-    }
-    res_ood = evaluate_ood_status(emb, proba, macaw_sem, centroids, sim_threshold=0.55, prob_threshold=0.10)
+    val_proba = np.full((100, 10), 0.05, dtype=np.float32)
+    val_proba[:, 0] = 0.55
+
+    detector = ClassicalOODDetector(n_neighbors=5).fit(X_train)
+    detector.calibrate(X_val, val_proba)
+
+    # Điểm ngoại lai cách rất xa phân bố huấn luyện -> phải bị gắn cờ OOD
+    outlier = np.full(16, 15.0, dtype=np.float32)
+    flat_proba = np.full(10, 0.10, dtype=np.float32)
+    res_ood = detector.evaluate_sample(outlier, flat_proba)
     assert res_ood["is_ood"] is True
     assert res_ood["severity"] == "ood"
 
-    # Ảnh hợp lệ gần tâm lớp và không phải non-CUB bird phải trả về ok
-    cub_sem = {
-        "imagenet_id": 14,
-        "imagenet_label": "indigo bunting",
-        "imagenet_prob": 0.88,
-        "imagenet_is_bird": True,
-        "imagenet_bird_prob_sum": 0.95,
-        "non_cub_bird_vn": None,
-    }
-    res_ok = evaluate_ood_status(emb, proba, cub_sem, centroids, sim_threshold=0.55, prob_threshold=0.10)
+    # Điểm nằm ngay trong phân bố huấn luyện với xác suất tự tin -> ok
+    inlier = X_train[0]
+    confident_proba = np.array([0.70] + [0.30 / 9] * 9, dtype=np.float32)
+    res_ok = detector.evaluate_sample(inlier, confident_proba)
     assert res_ok["is_ood"] is False
     assert res_ok["severity"] == "ok"
