@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Dataset & Large Caches (CUB-200-2011 is ~1.15GB)
+data/
+*.tgz
+*.tar.gz
+*.zip
+*.npz
+
+# Large trained models (>100MB GitHub limit)
+artifacts/*.joblib
+artifacts/*.pkl
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
