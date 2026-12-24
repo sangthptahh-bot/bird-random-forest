@@ -11,11 +11,14 @@ ARCHIVE_PATH = DATA_DIR / "CUB_200_2011.tgz"
 CUB_DIR = DATA_DIR / "CUB_200_2011"
 IMAGES_DIR = CUB_DIR / "images"
 FEATURES_CACHE_PATH = DATA_DIR / "cub200_features.npz"
+DEEP_FEATURES_CACHE_PATH = DATA_DIR / "cub200_convnext_features.npz"
 
 # Đường dẫn lưu mô hình và kết quả đánh giá
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
 MODEL_PATH = ARTIFACTS_DIR / "rf_cub200_model.joblib"
+DEEP_MODEL_PATH = ARTIFACTS_DIR / "rf_cub200_deep_model.joblib"
 METRICS_PATH = ARTIFACTS_DIR / "evaluation_metrics.json"
+DEEP_METRICS_PATH = ARTIFACTS_DIR / "deep_evaluation_metrics.json"
 EDA_STATS_PATH = ARTIFACTS_DIR / "eda_stats.json"
 
 # URL tải bộ dữ liệu CUB-200-2011 (ưu tiên mirror tốc độ cao CDN, dự phòng CaltechDATA)

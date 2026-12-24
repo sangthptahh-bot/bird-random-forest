@@ -13,4 +13,6 @@ seaborn>=0.13.0
 plotly>=5.18.0
 streamlit>=1.32.0
 streamlit-cropper>=0.2.2
+torch>=2.2.0
+torchvision>=0.17.0
 pytest>=8.0.0
